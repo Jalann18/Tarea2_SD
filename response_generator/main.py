@@ -48,7 +48,6 @@ def load_dataset():
 
     for zone_id in df["zone_id"].unique():
         zone_df = df[df["zone_id"] == zone_id].copy()
-        # Convertir a lista de namedtuples para acceso O(n) simple
         data[zone_id] = zone_df
         print(f"  {zone_id}: {len(zone_df)} edificios cargados en memoria")
 

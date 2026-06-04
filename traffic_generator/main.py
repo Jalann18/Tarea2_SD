@@ -1,14 +1,16 @@
 """
 main.py - Generador de Tráfico (Traffic Generator)
-Simula solicitudes de empresas de logística usando distribuciones
-Zipf (zonas populares más consultadas) y Uniforme.
+Simula solicitudes publicando consultas directamente en el tópico de Kafka consultas_geoespaciales.
 """
 import os
 import time
 import random
 import asyncio
+import uuid
+import json
 import httpx
 import numpy as np
+from confluent_kafka import Producer
 from fastapi import FastAPI, BackgroundTasks
 from pydantic import BaseModel
 from typing import Optional
@@ -16,7 +18,7 @@ from typing import Optional
 # -------------------------------------------------------------------------
 # Configuración
 # -------------------------------------------------------------------------
-CACHE_URL = os.getenv("CACHE_URL", "http://localhost:8002")
+KAFKA_BROKER = os.getenv("KAFKA_BROKER", "localhost:9092")
 METRICS_URL = os.getenv("METRICS_URL", "http://localhost:8003")
 DISTRIBUTION = os.getenv("DISTRIBUTION", "zipf")
 N_REQUESTS = int(os.getenv("N_REQUESTS", "1000"))
@@ -31,24 +33,37 @@ QUERY_TYPES = ["Q1", "Q2", "Q3", "Q4", "Q5"]
 CONFIDENCE_LEVELS = [0.0, 0.5, 0.7]
 
 # Popularidades de zonas (Zipf favorece Z1 >> Z2 >> ... >> Z5)
-ZONE_WEIGHTS_ZIPF = None  # se calculan dinámicamente
 ZONE_WEIGHTS_UNIFORM = [0.2, 0.2, 0.2, 0.2, 0.2]
-
-# Popularidades de query types (Q1 más frecuente según el enunciado)
 QUERY_WEIGHTS = [0.40, 0.20, 0.20, 0.10, 0.10]
 
 is_running = False
+kafka_producer: Producer = None
+
+
+@app.on_event("startup")
+def startup():
+    global kafka_producer
+    conf = {
+        'bootstrap.servers': KAFKA_BROKER,
+        'client.id': 'traffic_generator_producer'
+    }
+    kafka_producer = Producer(conf)
+    print(f"Conectado a Kafka como productor en {KAFKA_BROKER}")
+
+
+@app.on_event("shutdown")
+def shutdown():
+    if kafka_producer:
+        kafka_producer.flush()
 
 
 def get_zipf_weights(n: int, alpha: float) -> list[float]:
-    """Genera pesos Zipf normalizados para n elementos."""
     ranks = np.arange(1, n + 1)
     weights = 1.0 / np.power(ranks, alpha)
     return (weights / weights.sum()).tolist()
 
 
 def generate_query(distribution: str, alpha: float) -> dict:
-    """Genera una consulta aleatoria según la distribución de tráfico."""
     if distribution == "zipf":
         zone_weights = get_zipf_weights(len(ZONES), alpha)
     else:
@@ -116,14 +131,15 @@ async def run_traffic(n: int, dist: str, alpha: float, rate: float):
             query = generate_query(dist, alpha)
             t_send = time.time()
             try:
-                resp = await client.post(f"{CACHE_URL}/query", json=query)
-                resp.raise_for_status()
-                data = resp.json()
+                payload = {
+                    "id": f"req_{i}_{uuid.uuid4().hex[:8]}",
+                    "req": query,
+                    "retries": 0,
+                    "t_start": t_send
+                }
+                kafka_producer.produce('consultas_geoespaciales', value=json.dumps(payload).encode('utf-8'))
+                kafka_producer.poll(0)
                 results["success"] += 1
-                if data.get("cache_hit"):
-                    results["hits"] += 1
-                else:
-                    results["misses"] += 1
             except Exception as e:
                 results["errors"] += 1
                 print(f"  Error en request {i}: {e}")
@@ -137,7 +153,10 @@ async def run_traffic(n: int, dist: str, alpha: float, rate: float):
                 await asyncio.sleep(wait)
 
             if (i + 1) % 100 == 0:
-                print(f"  Progreso: {i+1}/{n} | Hits: {results['hits']} | Misses: {results['misses']}")
+                print(f"  Progreso: {i+1}/{n} enviados a Kafka.")
+
+    # Esperar un par de segundos a que se vacíe la cola local del productor
+    kafka_producer.flush()
 
     # Notificar fin al servicio de métricas
     async with httpx.AsyncClient(timeout=5.0) as client:

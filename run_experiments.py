@@ -67,6 +67,18 @@ def run_traffic(distribution: str, n_requests: int = N_REQUESTS, alpha: float = 
             break
         time.sleep(3)
 
+    # Esperar a que el consumidor de Kafka procese todos los mensajes (total_requests en metrics == n_requests)
+    print("  Esperando a que se procesen todos los mensajes en Kafka...")
+    start_wait = time.time()
+    while time.time() - start_wait < 120: # Max 120 seconds timeout
+        try:
+            stats = get_metrics_stats()
+            if stats["total_requests"] >= n_requests:
+                break
+        except Exception:
+            pass
+        time.sleep(1)
+
     time.sleep(2)  # dar tiempo a que las métricas se escriban
 
 
@@ -87,6 +99,10 @@ def restart_redis(maxmemory: str, policy: str, ttl: int = 300):
         ["docker", "compose", "stop", "redis"],
         cwd=".", capture_output=True, check=True
     )
+
+    # Generar un group.id único para evitar que el broker espere por rebalanceos de consumidores viejos
+    group_id = f"group_{int(time.time())}"
+
     # Actualizar .env temporalmente
     env_content = f"""CACHE_MAX_MEMORY={maxmemory}
 CACHE_EVICTION_POLICY={policy}
@@ -96,6 +112,8 @@ DISTRIBUTION=zipf
 N_REQUESTS={N_REQUESTS}
 ZIPF_ALPHA={ZIPF_ALPHA}
 REQUEST_RATE={REQUEST_RATE}
+KAFKA_GROUP_ID={group_id}
+KAFKA_OFFSET_RESET=latest
 """
     with open(".env", "w") as f:
         f.write(env_content)
@@ -106,12 +124,14 @@ REQUEST_RATE={REQUEST_RATE}
     )
     time.sleep(3)
 
-    # Reiniciar el cache_service para que se reconecte con el nuevo TTL
+    # Recrear el cache_service y consumer_worker para aplicar el nuevo TTL y Group ID
     subprocess.run(
-        ["docker", "compose", "restart", "cache_service"],
+        ["docker", "compose", "up", "-d", "cache_service", "consumer_worker"],
         cwd=".", capture_output=True, check=True
     )
-    time.sleep(5)
+    # Esperar a que los consumidores se conecten y suscriban
+    print("  Esperando 15s a que los consumidores se suscriban a Kafka...")
+    time.sleep(15)
 
 
 def save_result(results: list, filename: str):
@@ -147,9 +167,8 @@ def main():
     print("\n" + "="*60)
     print("EXPERIMENTO 1: Distribución de Tráfico (Zipf vs Uniforme)")
     print("="*60)
-    restart_redis("200mb", "allkeys-lru")
-
     for dist in ["zipf", "uniform"]:
+        restart_redis("200mb", "allkeys-lru")
         reset_metrics()
         run_traffic(dist)
         stats = get_metrics_stats()

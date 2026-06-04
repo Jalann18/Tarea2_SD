@@ -26,7 +26,10 @@ app = FastAPI(title="Metrics Storage", version="1.0")
 write_lock = threading.Lock()
 
 # Contador en memoria para estadísticas rápidas
-stats = defaultdict(lambda: {"hits": 0, "misses": 0, "latencies": [], "evictions": 0})
+stats = defaultdict(lambda: {
+    "hits": 0, "misses": 0, "latencies": [], "evictions": 0,
+    "retries": 0, "recoveries": 0, "dlq": 0, "consumer_lag": 0, "recovery_time": 0.0
+})
 experiments = []
 
 # -------------------------------------------------------------------------
@@ -60,7 +63,7 @@ def startup():
 # Modelos
 # -------------------------------------------------------------------------
 class MetricEvent(BaseModel):
-    event_type: str           # "hit" o "miss"
+    event_type: str           # "hit", "miss", "retry", "recovery", "dlq", "consumer_lag", "recovery_time"
     query_type: str           # Q1..Q5
     zone_id: str              # Z1..Z5
     cache_key: str
@@ -123,9 +126,21 @@ def receive_event(event: MetricEvent):
     key = f"{event.query_type}:{event.zone_id}"
     if event.event_type == "hit":
         stats[key]["hits"] += 1
-    else:
+    elif event.event_type == "miss":
         stats[key]["misses"] += 1
-    stats[key]["latencies"].append(event.latency_ms)
+    elif event.event_type == "retry":
+        stats[key]["retries"] += 1
+    elif event.event_type == "recovery":
+        stats[key]["recoveries"] += 1
+    elif event.event_type == "dlq":
+        stats[key]["dlq"] += 1
+    elif event.event_type == "consumer_lag":
+        stats[key]["consumer_lag"] = event.latency_ms
+    elif event.event_type == "recovery_time":
+        stats[key]["recovery_time"] = event.latency_ms
+
+    if event.event_type in ["hit", "miss", "recovery"]:
+        stats[key]["latencies"].append(event.latency_ms)
 
     return {"status": "ok"}
 
@@ -174,6 +189,9 @@ def get_stats():
     """Estadísticas agregadas en tiempo real."""
     total_hits = sum(s["hits"] for s in stats.values())
     total_misses = sum(s["misses"] for s in stats.values())
+    total_retries = sum(s["retries"] for s in stats.values())
+    total_recoveries = sum(s["recoveries"] for s in stats.values())
+    total_dlq = sum(s["dlq"] for s in stats.values())
     total = total_hits + total_misses
 
     all_latencies = [l for s in stats.values() for l in s["latencies"]]
@@ -190,6 +208,11 @@ def get_stats():
         "total_hits": total_hits,
         "total_misses": total_misses,
         "hit_rate": round(total_hits / total * 100, 2) if total > 0 else 0,
+        "retry_rate": round(total_retries / total_misses * 100, 2) if total_misses > 0 else 0,
+        "recovery_rate": round(total_recoveries / total_retries * 100, 2) if total_retries > 0 else 0,
+        "dlq_rate": round(total_dlq / total_misses * 100, 2) if total_misses > 0 else 0,
+        "backlog_size": sum(s["consumer_lag"] for s in stats.values()),
+        "last_recovery_time_ms": max([s["recovery_time"] for s in stats.values()] + [0]),
         "latency_p50_ms": percentile(all_latencies_sorted, 50),
         "latency_p95_ms": percentile(all_latencies_sorted, 95),
         "avg_latency_ms": round(sum(all_latencies) / len(all_latencies), 3) if all_latencies else 0,
@@ -197,6 +220,8 @@ def get_stats():
             k: {
                 "hits": v["hits"],
                 "misses": v["misses"],
+                "retries": v["retries"],
+                "dlq": v["dlq"],
                 "hit_rate": round(v["hits"] / (v["hits"] + v["misses"]) * 100, 2) if (v["hits"] + v["misses"]) > 0 else 0,
             }
             for k, v in stats.items()
